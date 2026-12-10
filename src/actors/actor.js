@@ -12,6 +12,7 @@ const HOLD_BEND = 1.2; // blender/build_characters.py と同じ
  * - 遠くのキャラは輪郭線と影を省く（距離は画質の設定 olDist / shDist）
  */
 const ALL = new Set();
+const _vp = new THREE.Vector3();
 const _frus = new THREE.Frustum(), _pm = new THREE.Matrix4(), _sp = new THREE.Sphere(), _wp = new THREE.Vector3();
 export function updateHumanoidLOD(camera, q) {
   _pm.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
@@ -50,13 +51,15 @@ export class Humanoid {
     ALL.add(this);
     this.mixer = h.mixer;
     this.retarget = h.retarget;
+    this.vrm = h.vrm || null;
+    this._lastPos = new THREE.Vector3(1e9, 0, 0);
     this.actions = h.actions;
     this.parts = h.parts;
     this.speed = 0;
     this.heading = 0;
     this.oneShot = null;
     // キャラごとの立ちポーズ
-    const idle = { Hero: 'IdleHero', Milia: 'IdleCute', Serena: 'IdleGrace', Gald: 'IdleTough' }[model];
+    const idle = { Hero: h.vrm ? 'IdleCute' : 'IdleHero', Milia: 'IdleCute', Serena: 'IdleGrace', Gald: 'IdleTough' }[model];
     if (idle && this.actions[idle]) this.actions.Idle = this.actions[idle];
     for (const k of ['Idle', 'Walk', 'Run']) {
       const a = this.actions[k];
@@ -81,7 +84,7 @@ export class Humanoid {
 
   /** まばたき（2〜5 秒おき、ときどき 2 回続けて）と、話しているあいだの口 */
   updateFace(dt) {
-    if (!this.morphs.length) return;
+    if (!this.morphs.length && !this.vrm) return;
     let blink = 0;
     if (this.blinkA >= 0) {
       this.blinkA += dt;
@@ -92,6 +95,12 @@ export class Humanoid {
     this.faceT = (this.faceT || 0) + dt;
     const target = this.speaking ? 0.35 + 0.65 * Math.abs(Math.sin(this.faceT * 13) * Math.sin(this.faceT * 7.3 + 1)) : 0;
     this.mouth += (target - this.mouth) * Math.min(1, dt * 18);
+    if (this.vrm) {
+      // VRM：表情の「まばたき」と口の「あ」
+      const em = this.vrm.expressionManager;
+      if (em) { em.setValue('blink', blink); em.setValue('aa', this.mouth * 0.75); }
+      return;
+    }
     for (const m of this.morphs) {
       const inf = m.o.morphTargetInfluences;
       if (m.blink !== undefined) inf[m.blink] = blink;
@@ -169,6 +178,15 @@ export class Humanoid {
     if (hb) hb.quaternion.copy(this.holdBase);
     this.mixer.update(dt);
     if (this.retarget) this.retarget.update();
+    if (this.vrm) {
+      // 大きく動いた（場所の切りかえ）ときは、髪やスカートのゆれをリセット
+      this.root.getWorldPosition(_vp);
+      const jumped = _vp.distanceToSquared(this._lastPos) > 4;
+      this._lastPos.copy(_vp);
+      this.root.updateMatrixWorld(true);
+      if (jumped && this.vrm.springBoneManager) this.vrm.springBoneManager.reset();
+      this.vrm.update(dt);
+    }
     for (const [a, b] of this.outlinePairs) b.visible = a.visible && this.olOn;
     this.updateFace(dt);
     if (hb) { this.holdBase.copy(hb.quaternion); hb.quaternion.multiply(this.holdQ); }

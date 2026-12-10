@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+import { VRMLoaderPlugin, VRMUtils } from '@pixiv/three-vrm';
 import { Heightfield, buildTerrain } from './terrain.js';
 import { createWater } from './water.js';
 import { createGrass } from './grass.js';
@@ -63,10 +64,15 @@ export class World {
 
   async load(onProgress) {
     const prog = {};
-    const report = () => { const v = Object.values(prog); onProgress(v.reduce((a, b) => a + b, 0) / 5); };
+    const report = () => { const v = Object.values(prog); onProgress(v.reduce((a, b) => a + b, 0) / 6); };
     const get = (key, url) => this.gltf(url, (p) => { prog[key] = p; report(); }).then((g) => { prog[key] = 1; report(); return g; });
     const json = fetch('assets/world.json').then((r) => r.json()).then((j) => { prog.json = 1; report(); return j; });
-    const [wg, pg, cg, ig, data] = await Promise.all([get('w', 'assets/world.glb'), get('p', 'assets/props.glb'), get('c', 'assets/characters.glb'), get('i', 'assets/interiors.glb'), json]);
+    // 主人公はユーザーが VRoid で作ったアリス（VRM）
+    const vrmLoader = new GLTFLoader();
+    vrmLoader.register((parser) => new VRMLoaderPlugin(parser));
+    const vrmP = new Promise((res) => vrmLoader.load('assets/vrm/alice.vrm', (g) => { prog.v = 1; report(); res(g); },
+      (e) => { if (e.total) { prog.v = e.loaded / e.total; report(); } }, (e) => { console.warn('VRM', e); res(null); }));
+    const [wg, pg, cg, ig, data, vg] = await Promise.all([get('w', 'assets/world.glb'), get('p', 'assets/props.glb'), get('c', 'assets/characters.glb'), get('i', 'assets/interiors.glb'), json, vrmP]);
     for (const g of [wg, pg, cg, ig]) World.cleanNames(g.scene);
     this.propsScene = pg.scene;
 
@@ -76,6 +82,10 @@ export class World {
     const main = this.makeMap('main', wg.scene, data);
     this.seal = wg.scene.getObjectByName('TowerSeal');
     this.lib = new ModelLibrary(cg);
+    if (vg && vg.userData.vrm) {
+      VRMUtils.combineSkeletons(vg.scene);
+      this.lib.addVRM('Hero', vg.userData.vrm);
+    }
     ig.scene.traverse((o) => { if (o.isMesh) enhanceSurface(o.material, main.terrain.heightTex, main.hf.uvParams, true); });
     this.interiors = new Interiors(data.interiors, ig, this.scene, this.fx);
     this.useMap('main');

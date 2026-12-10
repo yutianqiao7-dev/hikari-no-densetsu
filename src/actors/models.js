@@ -264,6 +264,19 @@ function detailKind(n) {
  * 共通の骨格の「休みの姿勢からの回転の差」を移して動かす。
  * lock：その骨をどれだけ親といっしょに固めるか（1 = 腰に当てた手や杖を持つ手をそのままに）
  */
+/** VRM の骨（three-vrm の名前）→ 共通の骨格の名前 */
+const VRM_BONES = {
+  hips: 'hips', spine: 'spine', chest: 'chest', neck: 'neck', head: 'head',
+  leftShoulder: 'shoulderL', leftUpperArm: 'upper_armL', leftLowerArm: 'forearmL', leftHand: 'handL',
+  rightShoulder: 'shoulderR', rightUpperArm: 'upper_armR', rightLowerArm: 'forearmR', rightHand: 'handR',
+  leftUpperLeg: 'thighL', leftLowerLeg: 'shinL', leftFoot: 'footL',
+  rightUpperLeg: 'thighR', rightLowerLeg: 'shinR', rightFoot: 'footR',
+};
+/** VRM は腕を真横にのばした T ポーズなので、腕の骨の向きを共通の骨格（腕を下ろした形）にそろえる */
+const VRM_RETARGET = { align: ['upper_armL', 'forearmL', 'handL', 'upper_armR', 'forearmR', 'handR'] };
+/** VRM の大きさ（VRoid は 1.5m ほど） */
+const VRM_SCALE = { Hero: 1.1 };
+
 const RETARGET = {
   // 勇者・ガルド・町の人は、腕を少し開いた立ち姿（A ポーズ）で作ったので、固める骨はない
   // 勇者（ユーザーのモデル）は腕を真横にのばした T ポーズなので、腕の骨の向きを共通の骨格（腕を下ろした形）にそろえる
@@ -281,47 +294,77 @@ function makeRetarget(hero, root, cfg) {
   stdRoot.add(sh);
   const std = {};
   sh.traverse((o) => { if (o.isBone) std[o.name] = o; });
-  // 親から順に（休みの姿勢の、ルートから見た向き）
-  const list = [];
+  root.updateMatrixWorld(true);
   const restW = (b, top) => {
     const q = new THREE.Quaternion();
     for (let o = b; o && o !== top; o = o.parent) q.premultiply(o.quaternion);
     return q;
   };
+  // 共通の骨格（親から順に）：いまの向きを毎フレーム求める
+  const sList = [];
+  sh.traverse((o) => { if (o.isBone) sList.push({ s: o, parent: null, Ws: new THREE.Quaternion(), restInv: restW(o, stdRoot).invert() }); });
+  for (const e of sList) e.parent = sList.find((x) => x.s === e.s.parent) || null;
+  const sMap = new Map(sList.map((e) => [e.s.name, e]));
+  // このモデルの骨（親から順に）。共通の骨格にない骨（VRM の上胸・つま先・髪など）は休みの姿勢のまま親についていく
+  const list = [];
   cusHips.traverse((o) => {
-    if (!o.isBone || !std[o.name]) return;
+    if (!o.isBone && o !== cusHips) return;
+    const se = sMap.get(o.name) || null;
     list.push({
-      c: o, s: std[o.name],
-      parent: list.find((e) => e.c === o.parent) || null,
+      c: o, se,
       restC: restW(o, root),
-      restSinv: restW(std[o.name], stdRoot).invert(),
       lock: (cfg.lock && cfg.lock[o.name]) || 0,
       align: (cfg.align || []).includes(o.name),
-      D: new THREE.Quaternion(), Ws: new THREE.Quaternion(), Wc: new THREE.Quaternion(),
+      D: new THREE.Quaternion(), W: new THREE.Quaternion(), R: new THREE.Quaternion(), hasD: false,
     });
   });
-  // 向きをそろえる骨：休みの姿勢での骨の向き（骨の Y 軸）を、共通の骨格の向きに回す
+  const cMap = new Map(list.map((e) => [e.c, e]));
+  // 腰より上（ルートまで）の、動かない親の向き
+  const top = restW(cusHips.parent, root);
+  for (const e of list) e.parent = cMap.get(e.c.parent) || null;
+  // 向きをそろえる骨：休みの姿勢で「この骨から次の骨へ」の向き（骨の軸の決まりがモデルでちがっても使える）を、共通の骨格の向きに回す
+  stdRoot.updateMatrixWorld(true);
+  const invRoot = root.matrixWorld.clone().invert();
+  const posC = (o) => o.getWorldPosition(new THREE.Vector3()).applyMatrix4(invRoot);
+  const posS = (o) => o.getWorldPosition(new THREE.Vector3());
+  const NEXT = { upper_armL: 'forearmL', forearmL: 'handL', upper_armR: 'forearmR', forearmR: 'handR', thighL: 'shinL', shinL: 'footL', thighR: 'shinR', shinR: 'footR' };
+  const PREV = { handL: 'forearmL', handR: 'forearmR' };
+  const dirOf = (name, pos, find) => {
+    const a_ = find(name);
+    if (!a_) return null;
+    if (NEXT[name]) { const b_ = find(NEXT[name]); if (b_) return pos(b_).sub(pos(a_)).normalize(); }
+    if (PREV[name]) return dirOf(PREV[name], pos, find);
+    return null;
+  };
+  const findC = (n) => list.find((x) => x.c.name === n)?.c;
+  const findS = (n) => std[n];
   for (const e of list) {
-    e.R = new THREE.Quaternion();
-    if (!e.align) continue;
-    const dc = new THREE.Vector3(0, 1, 0).applyQuaternion(e.restC);
-    const ds = new THREE.Vector3(0, 1, 0).applyQuaternion(e.restSinv.clone().invert());
-    e.R.setFromUnitVectors(dc.normalize(), ds.normalize());
+    if (!e.align || !e.se) continue;
+    const dc = dirOf(e.c.name, posC, findC), ds = dirOf(e.c.name, posS, findS);
+    if (dc && ds) e.R.setFromUnitVectors(dc, ds);
   }
   const hipS = sh.position.clone(), hipC = cusHips.position.clone();
-  const ratio = hipC.length() / Math.max(hipS.length(), 1e-4);
+  const ratio = (cfg.hipRatio || 1) * hipC.length() / Math.max(hipS.length(), 1e-4);
   const tmp = new THREE.Quaternion(), ID = new THREE.Quaternion(), dp = new THREE.Vector3();
   return {
     stdRoot,
     update() {
+      for (const e of sList) e.Ws.copy(e.parent ? e.parent.Ws : ID).multiply(e.s.quaternion);
       for (const e of list) {
-        // 共通の骨格の、いまの向きと休みの向きの差（ルートから見て）を、この骨の休みの向きにかける
-        e.Ws.copy(e.parent ? e.parent.Ws : ID).multiply(e.s.quaternion);
-        e.D.copy(e.Ws).multiply(e.restSinv);
-        if (e.lock && e.parent) e.D.slerp(e.parent.D, e.lock);
-        e.Wc.copy(e.D).multiply(e.R).multiply(e.restC);
-        tmp.copy(e.parent ? e.parent.Wc : ID).invert();
-        e.c.quaternion.copy(tmp.multiply(e.Wc));
+        const pW = e.parent ? e.parent.W : top;
+        if (e.se) {
+          // 共通の骨格の、いまの向きと休みの向きの差（ルートから見て）を、この骨の休みの向きにかける
+          e.D.copy(e.se.Ws).multiply(e.se.restInv);
+          let pa = e.parent;
+          while (pa && !pa.hasD) pa = pa.parent;
+          if (e.lock && pa) e.D.slerp(pa.D, e.lock);
+          e.hasD = true;
+          e.W.copy(e.D).multiply(e.R).multiply(e.restC);
+          tmp.copy(pW).invert();
+          e.c.quaternion.copy(tmp.multiply(e.W));
+        } else {
+          e.W.copy(pW).multiply(e.c.quaternion);
+        }
       }
       // 腰の上下・前後の動きは背の高さに合わせて
       dp.copy(sh.position).sub(hipS);
@@ -444,8 +487,39 @@ export class ModelLibrary {
     return p;
   }
 
+  /** VRM のキャラ（VRoid で作ったアリスなど）を、この名前の人型として使う */
+  addVRM(name, vrm) {
+    this.vrms = this.vrms || {};
+    this.vrms[name] = vrm;
+  }
+
+  /** VRM の人型：骨の名前を共通の骨格にそろえ、共通のアニメーションを回転の差として移す。陰と輪郭線は VRM（MToon）のまま */
+  vrmHumanoid(name) {
+    const vrm = this.vrms[name];
+    const root = new THREE.Group();
+    root.name = name;
+    root.add(vrm.scene);
+    vrm.scene.scale.setScalar(VRM_SCALE[name] || 1);
+    vrm.humanoid.autoUpdateHumanBones = false;
+    for (const [k, nm] of Object.entries(VRM_BONES)) {
+      const n = vrm.humanoid.getRawBoneNode(k);
+      if (n) n.name = nm;
+    }
+    vrm.scene.traverse((o) => {
+      if (o.isMesh) { o.frustumCulled = false; o.castShadow = true; o.receiveShadow = true; }
+    });
+    root.updateMatrixWorld(true);
+    const stdT = this.templates.StdRig || this.templates.Hero;
+    const rt = makeRetarget(stdT, root, RETARGET[name] || VRM_RETARGET);
+    const mixer = new THREE.AnimationMixer(rt.stdRoot);
+    const actions = {};
+    for (const [k, clip] of Object.entries(this.clips)) actions[k] = mixer.clipAction(clip);
+    return { root, mixer, actions, parts: {}, outlinePairs: [], retarget: rt, vrm };
+  }
+
   /** 人型キャラクター（スキンメッシュ） */
   humanoid(name) {
+    if (this.vrms && this.vrms[name]) return this.vrmHumanoid(name);
     const t = this.templates[name];
     const root = SkeletonUtils.clone(t);
     root.position.set(0, 0, 0);
